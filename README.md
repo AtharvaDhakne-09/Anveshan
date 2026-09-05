@@ -14,6 +14,7 @@ Built with Python 3 and the following libraries: `pandas`, `networkx`, `scikit-l
 - [Pipeline Components](#pipeline-components)
 - [Planted Anomaly Patterns](#planted-anomaly-patterns)
 - [Feature Engineering](#feature-engineering)
+- [Live Feed](#live-feed)
 - [Installation](#installation)
 - [Usage](#usage)
 - [Dashboard Guide](#dashboard-guide)
@@ -223,6 +224,127 @@ For each top-20 anomaly, the engine compares each feature to the dataset mean ±
 
 ---
 
+## Live Feed
+
+### Overview
+
+`live_feed.py` provides a real-time data source that connects to the [Blockchain.info WebSocket API](https://www.blockchain.com/explorer/api) and streams live, unconfirmed Bitcoin transactions. Each transaction is enriched with synthetic network-layer metadata to maintain schema compatibility with the synthetic data pipeline.
+
+### Features
+
+- **Real-time streaming**: Connects to `wss://ws.blockchain.info/inv` and subscribes to `unconfirmed_sub`
+- **Schema compatible**: Output matches `generate_data.py` format exactly — drop-in for the existing pipeline
+- **Synthetic enrichment**: Generates `src_ip`, `dst_ip`, `src_port`, `dst_port`, `geo_country` for transactions that don't have IP information
+- **Automatic reconnection**: Handles WebSocket disconnections with exponential backoff (1s → 60s max)
+- **Progress reporting**: Prints each captured txid and running totals every 20 transactions
+- **CSV append mode**: Continuously appends to `data/live_transactions.csv` without overwriting
+
+### Live Feed Component Breakdown
+
+| Step | Description |
+|------|-------------|
+| 1 | Connect to WebSocket and subscribe to unconfirmed transactions |
+| 2 | Receive messages of shape `{"op": "utx", "x": {...}}` |
+| 3 | Parse transaction object `x` — extract hash, time, inputs, outputs |
+| 4 | Convert satoshis to BTC (divide by 100,000,000) |
+| 5 | Generate synthetic network metadata (IPs, ports, country) |
+| 6 | Append row to `data/live_transactions.csv` with correct schema |
+| 7 | Print output and retry on disconnect |
+
+### Data Flow
+
+```
+WebSocket (live txs)  →  live_feed.py  →  data/live_transactions.csv  ↑
+                                              │
+                                              │ (same schema as generate_data.py)
+                                              ↓
+                                    ingest.py / graph.py / detect.py / app.py
+```
+
+### Transaction Mapping
+
+| Blockchain.info field | Our CSV column | Transformation |
+|----------------------|----------------|----------------|
+| `x.hash` | `txid` | Direct copy |
+| `x.time` | `timestamp` | Unix epoch → ISO 8601 |
+| `x.inputs[i].prev_out.addr` | `input_addresses` | Semicolon-joined list |
+| `x.inputs[i].prev_out.value` | `input_amounts` | Satoshis → BTC, semicolon-joined |
+| `x.out[i].addr` | `output_addresses` | Semicolon-joined, skip null |
+| `x.out[i].value` | `output_amounts` | Satoshis → BTC, semicolon-joined |
+| n/a | `src_ip` | Random IPv4 (1-223.x.x.x) |
+| n/a | `dst_ip` | Random IPv4 (1-223.x.x.x) |
+| n/a | `src_port` | Random ephemeral (1024-65535) |
+| n/a | `dst_port` | Random ephemeral (1024-65535) |
+| n/a | `geo_country` | Random from same distribution as `generate_data.py` |
+
+### Usage
+
+#### Standalone Streaming
+
+```bash
+# Run the live feed (keeps running until Ctrl+C)
+python live_feed.py
+```
+
+Output example:
+```
+[live_feed] Starting live Bitcoin transaction feed...
+[live_feed] Writing to data/live_transactions.csv
+[live_feed] Press Ctrl+C to stop
+[live_feed] Connected to wss://ws.blockchain.info/inv
+[live_feed] Subscribed to unconfirmed transactions
+[1] 05dbd2d6a6d6b0b788718954d76adb341c7180223b13e3bc73878109b6f61e82
+[2] fc856e74ce87f51bd7368996f802ae63db57ee625928cb5f975148b728511e1d
+[live_feed] Running total: 20 transactions captured
+```
+
+#### Combining Live with Synthetic Data
+
+```bash
+# Generate baseline synthetic dataset
+python generate_data.py
+
+# Append live transactions (append only, skip existing header)
+tail -n +2 data/live_transactions.csv >> transactions.csv
+
+# Run detection pipeline (works on combined data)
+python detect.py
+
+# Launch dashboard
+streamlit run app.py
+```
+
+#### Processing Only Live Data
+
+```bash
+# Create a symlink or copy live data to expected location
+ln -sf data/live_transactions.csv transactions.csv
+python detect.py
+streamlit run app.py
+```
+
+### Requirements
+
+- `websockets` — Python WebSocket client library
+
+Add to your dependencies:
+```bash
+pip install websockets
+```
+
+Or use the updated install command (includes all dependencies):
+```bash
+pip install pandas networkx scikit-learn streamlit pyvis websockets
+```
+
+### Limitations
+
+- **No real IP/Location data**: Blockchain.info transactions don't carry network-layer metadata. All `src_ip`, `dst_ip`, `src_port`, `dst_port`, and `geo_country` fields are synthetically generated to match the distribution used in `generate_data.py`
+- **Connection limits**: High-volume applications may need to add rate limiting or batching
+- **Transaction format**: Some non-standard transactions (e.g., coinbase inputs with no previous output) may be skipped or partially parsed
+
+---
+
 ## Installation
 
 ### Prerequisites
@@ -233,7 +355,7 @@ For each top-20 anomaly, the engine compares each feature to the dataset mean ±
 ### Install Dependencies
 
 ```bash
-pip install pandas networkx scikit-learn streamlit pyvis
+pip install pandas networkx scikit-learn streamlit pyvis websockets
 ```
 
 **Alternative**: If you prefer to pin exact versions, create a `requirements.txt`:
@@ -517,7 +639,7 @@ Replace `generate_data.py` with a real data loader that produces the same DataFr
 
 | Problem | Diagnosis | Fix |
 |---------|-----------|-----|
-| `ModuleNotFoundError` | Missing dependency | Run `pip install pandas networkx scikit-learn streamlit pyvis` |
+| `ModuleNotFoundError` | Missing dependency | Run `pip install pandas networkx scikit-learn streamlit pyvis websockets` |
 | `FileNotFoundError: transactions.csv` | Data not generated | Run `python generate_data.py` first |
 | `FileNotFoundError: entity_map.pkl` | Detection not run | Run `python detect.py` first |
 | Dashboard shows empty table | Missing CSV files | Run full pipeline: `python generate_data.py && python detect.py` |
