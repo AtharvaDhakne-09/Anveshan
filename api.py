@@ -1,0 +1,338 @@
+"""
+FastAPI wrapper for Bitcoin transaction monitoring pipeline.
+Provides REST endpoints to access pipeline outputs without modifying existing code.
+"""
+
+import os
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import pandas as pd
+import networkx as nx
+import pickle
+
+app = FastAPI(title="Bitcoin Transaction Monitoring API", version="1.0.0")
+
+# Enable CORS for localhost (frontend development)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Cache for graph to avoid rebuilding on every request
+_graph_cache = None
+
+
+def load_csv_stripped(filename):
+    """Load a CSV and strip trailing whitespace from column names."""
+    df = pd.read_csv(filename)
+    df.columns = df.columns.str.strip()
+    return df
+
+
+def build_graph_from_csv(df: pd.DataFrame) -> nx.DiGraph:
+    """
+    Build a NetworkX directed graph from transaction DataFrame.
+    Mirrors graph.py logic but loads CSV directly with column name fix.
+    """
+    # Union-Find for CIO clustering
+    class UnionFind:
+        def __init__(self):
+            self.parent = {}
+
+        def find(self, x):
+            if x not in self.parent:
+                self.parent[x] = x
+            if self.parent[x] != x:
+                self.parent[x] = self.find(self.parent[x])
+            return self.parent[x]
+
+        def union(self, x, y):
+            px, py = self.find(x), self.find(y)
+            if px != py:
+                self.parent[px] = py
+
+    # Parse semicolon-separated fields
+    for col in ['input_addresses', 'output_addresses', 'input_amounts', 'output_amounts']:
+        df = df.copy()
+        df[col] = df[col].fillna('').apply(lambda s: s.split(';') if s else [])
+
+    # Compute derived fields
+    df['total_in'] = df['input_amounts'].apply(
+        lambda lst: sum(float(x) for x in lst) if lst else 0.0
+    )
+    df['total_out'] = df['output_amounts'].apply(
+        lambda lst: sum(float(x) for x in lst) if lst else 0.0
+    )
+    df['n_inputs'] = df['input_addresses'].apply(len)
+    df['n_outputs'] = df['output_addresses'].apply(len)
+
+    # Union-Find pass — merge addresses that co-appear as inputs on any tx
+    uf = UnionFind()
+    for _, row in df.iterrows():
+        addrs = row['input_addresses']
+        if len(addrs) > 1:
+            first = str(addrs[0]).strip()
+            for a in addrs[1:]:
+                uf.union(first, str(a).strip())
+
+    # Canonical entity label
+    entity_map = {}
+
+    def entity(addr):
+        addr_str = str(addr).strip()
+        if addr_str not in entity_map:
+            entity_map[addr_str] = uf.find(addr_str)
+        return entity_map[addr_str]
+
+    # Build directed graph
+    G = nx.DiGraph()
+
+    for _, row in df.iterrows():
+        txid = str(row['txid']).strip()
+        entity_ids = [entity(a) for a in row['input_addresses']]
+        out_entities = [entity(a) for a in row['output_addresses']]
+
+        # Node for the transaction
+        G.add_node(txid,
+                   ntype='tx',
+                   total_in=row['total_in'],
+                   total_out=row['total_out'],
+                   n_inputs=row['n_inputs'],
+                   n_outputs=row['n_outputs'],
+                   timestamp=row['timestamp'])
+
+        # Input edges: wallet_entity -> tx
+        for eid in entity_ids:
+            if not G.has_node(eid):
+                G.add_node(eid, ntype='wallet', entity_id=eid)
+            G.add_edge(eid, txid, etype='spends')
+
+        # Output edges: tx -> wallet_entity
+        for eid in out_entities:
+            if not G.has_node(eid):
+                G.add_node(eid, ntype='wallet', entity_id=eid)
+            G.add_edge(txid, eid, etype='receives')
+
+    # Count transactions per entity
+    entity_tx_count = {}
+    for _, row in df.iterrows():
+        for a in row['input_addresses']:
+            e = entity(a)
+            entity_tx_count[e] = entity_tx_count.get(e, 0) + 1
+
+    # Annotate wallet nodes
+    for node, data in G.nodes(data=True):
+        if data.get('ntype') == 'wallet':
+            eid = data.get('entity_id', node)
+            data['tx_count'] = entity_tx_count.get(eid, 0)
+
+    return G
+
+
+def load_graph():
+    """Load and cache the NetworkX graph."""
+    global _graph_cache
+    if _graph_cache is None:
+        if os.path.exists('transactions.csv'):
+            df = load_csv_stripped('transactions.csv')
+            _graph_cache = build_graph_from_csv(df)
+        else:
+            _graph_cache = nx.DiGraph()
+    return _graph_cache
+
+
+@app.get("/alerts")
+async def get_alerts():
+    """
+    Get the ranked alert list (top 20 anomalies with explanations)
+    Returns data from top20_anomalies.csv
+    """
+    try:
+        if os.path.exists('top20_anomalies.csv'):
+            df = load_csv_stripped('top20_anomalies.csv')
+            return df.to_dict(orient='records')
+        else:
+            return {"error": "top20_anomalies.csv not found. Run detect.py first."}
+    except Exception as e:
+        return {"error": f"Failed to load alerts: {str(e)}"}
+
+
+@app.get("/graph")
+async def get_graph(limit: int = 200):
+    """
+    Get the current NetworkX graph as JSON
+    Returns nodes and edges with proper typing.
+    Limits to top N transactions to keep payload manageable.
+    """
+    try:
+        G = load_graph()
+
+        # Separate tx nodes and wallet nodes
+        tx_nodes = [(n, d) for n, d in G.nodes(data=True) if d.get('ntype') == 'tx']
+
+        # Limit tx nodes
+        if len(tx_nodes) > limit:
+            tx_nodes = tx_nodes[:limit]
+
+        # Build set of included tx IDs
+        included_ids = set(str(n).strip() for n, _ in tx_nodes)
+
+        # Add only wallets that are connected to the included txs (not all wallets)
+        for txid, _ in tx_nodes:
+            for neighbor in list(G.predecessors(txid)) + list(G.successors(txid)):
+                clean = str(neighbor).strip()
+                included_ids.add(clean)
+
+        nodes = []
+        for node_id, node_data in G.nodes(data=True):
+            clean_id = str(node_id).strip()
+            if clean_id not in included_ids:
+                continue
+
+            node_type = node_data.get('ntype', 'unknown')
+            node_info = {
+                "id": clean_id,
+                "type": node_type,
+            }
+
+            # Add entity_id for wallet nodes
+            if node_type == 'wallet':
+                node_info["entity_id"] = str(node_data.get('entity_id', node_id)).strip()
+
+            # Add transaction-specific fields
+            if node_type == 'tx':
+                node_info.update({
+                    "total_in": node_data.get('total_in', 0),
+                    "total_out": node_data.get('total_out', 0),
+                    "n_inputs": node_data.get('n_inputs', 0),
+                    "n_outputs": node_data.get('n_outputs', 0),
+                    "timestamp": str(node_data.get('timestamp', '')).strip()
+                })
+
+            nodes.append(node_info)
+
+        edges = []
+        for source, target, edge_data in G.edges(data=True):
+            s, t = str(source).strip(), str(target).strip()
+            if s in included_ids and t in included_ids:
+                edges.append({
+                    "source": s,
+                    "target": t,
+                    "type": edge_data.get('etype', 'unknown')
+                })
+
+        return {
+            "nodes": nodes,
+            "edges": edges
+        }
+    except Exception as e:
+        return {"error": f"Failed to load graph: {str(e)}"}
+
+
+@app.get("/graph/subgraph/{txid}")
+async def get_subgraph(txid: str, radius: int = 2):
+    """
+    Get a subgraph centered on a specific transaction.
+    Useful for detailed inspection when a user selects an alert.
+    """
+    try:
+        G = load_graph()
+        clean_txid = txid.strip()
+
+        # Find the actual node ID (may have leading/trailing whitespace from CSV)
+        target_node = None
+        for n in G.nodes():
+            if G.nodes[n].get('ntype') == 'tx' and str(n).strip() == clean_txid:
+                target_node = n
+                break
+
+        if target_node is None:
+            return {"error": f"Transaction {txid} not found in graph."}
+
+        # Collect nodes within radius
+        included_ids = {clean_txid}
+        current_frontier = {target_node}
+
+        for _ in range(radius):
+            next_frontier = set()
+            for node in current_frontier:
+                next_frontier.update(G.predecessors(node))
+                next_frontier.update(G.successors(node))
+            included_ids.update(str(n).strip() for n in next_frontier)
+            current_frontier = next_frontier
+
+        nodes = []
+        for node_id, node_data in G.nodes(data=True):
+            clean_id = str(node_id).strip()
+            if clean_id not in included_ids:
+                continue
+
+            node_type = node_data.get('ntype', 'unknown')
+            node_info = {
+                "id": clean_id,
+                "type": node_type,
+            }
+
+            if node_type == 'wallet':
+                node_info["entity_id"] = str(node_data.get('entity_id', node_id)).strip()
+
+            if node_type == 'tx':
+                node_info.update({
+                    "total_in": node_data.get('total_in', 0),
+                    "total_out": node_data.get('total_out', 0),
+                    "n_inputs": node_data.get('n_inputs', 0),
+                    "n_outputs": node_data.get('n_outputs', 0),
+                    "timestamp": str(node_data.get('timestamp', '')).strip()
+                })
+
+            nodes.append(node_info)
+
+        edges = []
+        for source, target, edge_data in G.edges(data=True):
+            s, t = str(source).strip(), str(target).strip()
+            if s in included_ids and t in included_ids:
+                edges.append({
+                    "source": s,
+                    "target": t,
+                    "type": edge_data.get('etype', 'unknown')
+                })
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "center": clean_txid
+        }
+    except Exception as e:
+        return {"error": f"Failed to load subgraph: {str(e)}"}
+
+
+@app.get("/feed/recent")
+async def get_feed_recent(limit: int = 50):
+    """
+    Get the last N rows from the live feed CSV
+    Defaults to 50 rows as requested
+    """
+    try:
+        live_feed_path = "data/live_transactions.csv"
+        if os.path.exists(live_feed_path):
+            df = load_csv_stripped(live_feed_path)
+            recent_df = df.tail(limit)
+            return recent_df.to_dict(orient='records')
+        else:
+            return {"error": "Live feed CSV not found. Run live_feed.py first."}
+    except Exception as e:
+        return {"error": f"Failed to load feed: {str(e)}"}
+
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy", "service": "Bitcoin Transaction Monitoring API"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

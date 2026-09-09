@@ -1,172 +1,223 @@
 """
-app.py
-Streamlit single-page dashboard showing:
-  - Sortable table of top-20 ranked anomalies
-  - Pyvis subgraph visualization for the selected transaction
+app.py — Bitcoin Transaction Monitor — Master Launcher
+
+Default mode (run this single command):
+    python app.py
+
+What it does, in order:
+  1. Verifies that the pipeline outputs exist (transactions.csv,
+     top20_anomalies.csv, all_ranked.csv, entity_map.pkl). If any are
+     missing, runs generate_data.py and detect.py to produce them.
+  2. Starts the FastAPI backend (api.py) on http://localhost:8000
+  3. Starts the Vite frontend (npm run dev) on http://localhost:3000
+  4. Opens the browser at http://localhost:3000
+  5. Watches both processes; tears them down cleanly on Ctrl+C
+
+Streamlit-only mode (original dashboard, unchanged):
+    python app.py --streamlit
+    # or, equivalently:
+    streamlit run streamlit_app.py
 """
 
-import streamlit as st
-import pandas as pd
-import networkx as nx
-import pickle
+import argparse
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import webbrowser
 from pathlib import Path
 
-st.set_page_config(page_title="Bitcoin TX Monitor", layout="wide")
+ROOT = Path(__file__).parent
+FRONTEND_DIR = ROOT / 'frontend'
+STREAMLIT_APP = ROOT / 'streamlit_app.py'
 
-# ---------------------------------------------------------------------------
-# Load data (cached)
-# ---------------------------------------------------------------------------
-@st.cache_data
-def load_data():
-    top20 = pd.read_csv('top20_anomalies.csv')
-    all_ranked = pd.read_csv('all_ranked.csv')
-    with open('entity_map.pkl', 'rb') as f:
-        entity_map, _ = pickle.load(f)
-    return top20, all_ranked, entity_map
+PIPELINE_SCRIPTS = [
+    ('generate_data.py', 'Generating synthetic transactions'),
+    ('detect.py',         'Running anomaly detection + graph build'),
+]
 
-@st.cache_data
-def load_df():
-    """Reload original df for graph building."""
-    import sys
-    sys.path.insert(0, '.')
-    from ingest import load
-    return load()
+REQUIRED_OUTPUTS = [
+    'transactions.csv',
+    'top20_anomalies.csv',
+    'all_ranked.csv',
+    'entity_map.pkl',
+]
 
-@st.cache_data
-def load_graph():
-    df = load_df()
-    G = nx.DiGraph()
-    for _, row in df.iterrows():
-        txid = row['txid']
-        G.add_node(txid, ntype='tx',
-                   total_in=row['total_in'],
-                   total_out=row['total_out'],
-                   n_inputs=row['n_inputs'],
-                   n_outputs=row['n_outputs'],
-                   timestamp=row['timestamp'])
-        for a in row['input_addresses']:
-            if not G.has_node(a):
-                G.add_node(a, ntype='wallet')
-            G.add_edge(a, txid, etype='spends')
-        for a in row['output_addresses']:
-            if not G.has_node(a):
-                G.add_node(a, ntype='wallet')
-            G.add_edge(txid, a, etype='receives')
-    return G
+BACKEND_SCRIPT = 'api.py'
+FRONTEND_HOST = 'http://localhost:3000'
+BACKEND_HOST = 'http://localhost:8000'
 
-def make_subgraph(G: nx.DiGraph, txid: str, radius: int = 1):
-    """Extract ego subgraph around txid: tx + input wallets + output wallets + 1-hop."""
-    nodes = {txid}
-    # Add direct neighbours
-    nodes.update(G.predecessors(txid))   # input wallets
-    nodes.update(G.successors(txid))     # output wallets
-    # One more hop from wallets
-    for n in list(nodes):
-        nodes.update(G.predecessors(n))
-        nodes.update(G.successors(n))
-    subgraph = G.subgraph(nodes).copy()
 
-    # Label wallets that are WALLET_PEEL_* or WALLET_CIO_* for visibility
-    for node in subgraph.nodes():
-        d = subgraph.nodes[node]
-        if d.get('ntype') == 'wallet' and 'WALLET' in str(node):
-            d['label'] = str(node)[:20]
-        elif d.get('ntype') == 'tx':
-            d['label'] = str(node)[:12] + '...'
+# ─────────────────────────────────────────────────────────────────────────────
+# Streamlit mode
+# ─────────────────────────────────────────────────────────────────────────────
 
-    return subgraph
+def run_streamlit_mode():
+    """Hand off to the original Streamlit dashboard."""
+    print('[app] Launching Streamlit dashboard (streamlit_app.py) ...')
+    result = subprocess.run(
+        [sys.executable, '-m', 'streamlit', 'run', str(STREAMLIT_APP)],
+        cwd=ROOT,
+    )
+    sys.exit(result.returncode)
 
-def render_pyvis(subgraph: nx.DiGraph):
-    """Render a NetworkX subgraph using pyvis, return HTML string."""
-    from pyvis.network import Network
-    import tempfile, os
 
-    net = Network(height='420px', width='100%', directed=True,
-                 bgcolor='#0d1117', font_color='white', notebook=False)
-    net.toggle_physics(True)
+# ─────────────────────────────────────────────────────────────────────────────
+# Full pipeline mode
+# ─────────────────────────────────────────────────────────────────────────────
 
-    for node, data in subgraph.nodes(data=True):
-        ntype = data.get('ntype', 'unknown')
-        if ntype == 'tx':
-            color = '#58a6ff'
-            shape = 'box'
-            title = (f"TX: {node}\n"
-                     f"In: {data.get('total_in', 0):.4f} BTC\n"
-                     f"Out: {data.get('total_out', 0):.4f} BTC\n"
-                     f"Inputs: {data.get('n_inputs', 0)}  "
-                     f"Outputs: {data.get('n_outputs', 0)}")
-        else:
-            color = '#3fb950'
-            shape = 'dot'
-            title = f"Wallet: {node}"
+def check_pipeline():
+    return all((ROOT / f).exists() for f in REQUIRED_OUTPUTS)
 
-        net.add_node(node, label=data.get('label', node[:10]),
-                     color=color, shape=shape, title=title)
 
-    for src, dst, edata in subgraph.edges(data=True):
-        etype = edata.get('etype', '')
-        color = '#ff7b72' if etype == 'spends' else '#79c0ff'
-        net.add_edge(src, dst, color=color, arrows='to')
+def run_pipeline():
+    print()
+    print('=' * 64)
+    print('  PIPELINE: data generation + anomaly detection')
+    print('=' * 64)
+    for script, desc in PIPELINE_SCRIPTS:
+        print(f'\n>> {desc}')
+        print(f'   python {script}')
+        print('-' * 64)
+        result = subprocess.run([sys.executable, script], cwd=ROOT)
+        if result.returncode != 0:
+            print(f'\n[ERROR] {script} exited with code {result.returncode}')
+            sys.exit(1)
+    print('\n   Pipeline complete.')
 
-    html = net.generate_html()
-    return html
 
-# ---------------------------------------------------------------------------
-# UI
-# ---------------------------------------------------------------------------
-st.title("Bitcoin Transaction Monitor")
-st.markdown("Anomaly detection via IsolationForest on synthesized Bitcoin transactions. "
-            "Select a row to inspect its local subgraph.")
+def start_backend():
+    print(f'\n>> Starting FastAPI on {BACKEND_HOST} ...')
+    return subprocess.Popen(
+        [sys.executable, BACKEND_SCRIPT],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
-top20, all_ranked, entity_map = load_data()
 
-# Summary stats
-col1, col2, col3 = st.columns(3)
-col1.metric("Total Transactions", len(all_ranked))
-col2.metric("Anomalies Flagged", int((all_ranked['anomaly_score'] == -1).sum()))
-col3.metric("Top-20 Alert Threshold", f"{all_ranked.iloc[19]['if_score']:.4f}")
+def start_frontend():
+    print(f'>> Starting Vite dev server on {FRONTEND_HOST} ...')
+    # shell=True on Windows so npm.cmd is found in PATH
+    return subprocess.Popen(
+        ['npm', 'run', 'dev'],
+        cwd=FRONTEND_DIR,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
 
-st.markdown("---")
 
-# Selected row
-st.subheader("Top-20 Ranked Alerts")
-with st.expander("Show column descriptions", expanded=False):
-    st.markdown("""
-    - **rank**: 1 = most anomalous
-    - **txid**: transaction identifier
-    - **amount**: total BTC input amount
-    - **n_inputs / n_outputs**: number of input/output addresses
-    - **if_score**: IsolationForest anomaly score (lower = more anomalous)
-    - **reason**: plain-English explanation of why this tx scored high
-    """)
+def wait_for(url, timeout=20, name='service'):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                if r.status == 200:
+                    print(f'   [OK] {name} ready')
+                    return True
+        except (urllib.error.URLError, ConnectionError, OSError):
+            pass
+        time.sleep(0.5)
+    print(f'   [WARN] {name} did not respond at {url} within {timeout}s')
+    return False
 
-selected = st.dataframe(
-    top20[['rank', 'txid', 'amount', 'n_inputs', 'n_outputs', 'if_score', 'reason']],
-    use_container_width=True,
-    hide_index=True,
-    on_select='rerun',
-    selection_mode='single-row'
-)
 
-# Subgraph panel
-st.subheader("Transaction Subgraph Explorer")
+def run_full():
+    print()
+    print('=' * 64)
+    print('  Bitcoin Transaction Monitor — Full Launch')
+    print('=' * 64)
 
-if selected['selection']['rows']:
-    sel_idx = selected['selection']['rows'][0]
-    sel_row = top20.iloc[sel_idx]
-    txid = sel_row['txid']
-    st.info(f"**Selected:** Rank {sel_row['rank']} — `{txid}`")
-    st.caption(f"Reason: {sel_row['reason']}")
-
-    G = load_graph()
-    if txid in G:
-        subg = make_subgraph(G, txid)
-        st.caption(f"Subgraph: {subg.number_of_nodes()} nodes, {subg.number_of_edges()} edges")
-        html = render_pyvis(subg)
-        st.components.v1.html(html, height=450, scrolling=True)
+    # 1. Pipeline
+    if check_pipeline():
+        print('   Pipeline outputs found — skipping generation.')
     else:
-        st.warning(f"txid `{txid}` not found in graph — run detect.py first.")
-else:
-    st.info("Select a row above to inspect its transaction subgraph.")
-    st.caption("The subgraph shows the transaction (blue box), its input wallets (green dots, left), "
-               "and output wallets (green dots, right). Red arrows = spends, blue arrows = receives.")
+        print('   Pipeline outputs missing — running full pipeline.')
+        run_pipeline()
+
+    # 2. Backend
+    backend = start_backend()
+    wait_for(f'{BACKEND_HOST}/health', timeout=15, name='FastAPI backend')
+
+    # 3. Frontend
+    frontend = start_frontend()
+    wait_for(FRONTEND_HOST, timeout=25, name='Vite frontend')
+
+    # 4. Summary
+    print()
+    print('=' * 64)
+    print('  ALL SYSTEMS UP')
+    print()
+    print(f'  Frontend (NTRO monitor):  {FRONTEND_HOST}')
+    print(f'  Backend (FastAPI):        {BACKEND_HOST}')
+    print(f'  API docs:                 {BACKEND_HOST}/docs')
+    print(f'  Streamlit (fallback):     http://localhost:8501')
+    print()
+    print('  Press Ctrl+C to stop all servers.')
+    print('=' * 64)
+
+    try:
+        webbrowser.open(FRONTEND_HOST)
+    except Exception:
+        pass
+
+    # 5. Watchdog
+    try:
+        while True:
+            time.sleep(2)
+            if backend.poll() is not None:
+                print('\n[ERROR] Backend (api.py) exited unexpectedly.')
+                frontend.terminate()
+                sys.exit(1)
+            if frontend.poll() is not None:
+                print('\n[ERROR] Frontend (npm) exited unexpectedly.')
+                backend.terminate()
+                sys.exit(1)
+    except KeyboardInterrupt:
+        print('\n[app] Shutting down...')
+    finally:
+        backend.terminate()
+        frontend.terminate()
+        backend.wait(timeout=5)
+        frontend.wait(timeout=5)
+        print('[app] Stopped.')
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main():
+    # Check for --help / -h first, before any other logic
+    if '--help' in sys.argv or '-h' in sys.argv:
+        print('Bitcoin Transaction Monitor — Usage')
+        print()
+        print('  python app.py           Full pipeline + FastAPI + Vite frontend')
+        print('  python app.py --streamlit   Streamlit dashboard only')
+        print()
+        print('The full mode runs generate_data.py + detect.py (if needed),')
+        print('starts FastAPI on :8000 and Vite on :3000, and opens')
+        print('the browser. Press Ctrl+C to stop both servers.')
+        print()
+        print('The Streamlit mode launches the original dashboard at :8501.')
+        sys.exit(0)
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        '--streamlit',
+        action='store_true',
+        help='Launch only the Streamlit dashboard (streamlit_app.py)',
+    )
+    args, _ = parser.parse_known_args()
+
+    if args.streamlit:
+        run_streamlit_mode()
+    else:
+        run_full()
+
+
+if __name__ == '__main__':
+    main()

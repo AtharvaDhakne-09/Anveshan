@@ -1,0 +1,110 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { fetchAlerts, fetchGraph, feedRecent } from './api';
+import GraphPanel from './components/GraphPanel2D';
+import AlertsPanel from './components/AlertsPanel';
+import FeedTicker from './components/FeedTicker';
+
+const POLL_ALERTS_MS = 5000;
+const POLL_FEED_MS = 3000;
+const POLL_GRAPH_MS = 30000;
+
+export default function App() {
+  const [alerts, setAlerts] = useState([]);
+  const [graphData, setGraphData] = useState({ nodes: [], edges: [] });
+  const [feedItems, setFeedItems] = useState([]);
+  const [selectedEntity, setSelectedEntity] = useState(null);
+
+  // Load and poll alerts
+  const loadAlerts = useCallback(async () => {
+    try {
+      const data = await fetchAlerts();
+      setAlerts(Array.isArray(data) ? data : []);
+    } catch (e) {
+      console.error('Failed to load alerts:', e);
+    }
+  }, []);
+
+  // Load graph
+  const loadGraph = useCallback(async () => {
+    try {
+      const data = await fetchGraph();
+      setGraphData(data);
+    } catch (e) {
+      console.error('Failed to load graph:', e);
+    }
+  }, []);
+
+  // Load feed
+  const loadFeed = useCallback(async () => {
+    try {
+      const data = await feedRecent(50);
+      setFeedItems(Array.isArray(data) ? data : []);
+    } catch (e) {
+      console.error('Failed to load feed:', e);
+    }
+  }, []);
+
+  // Initial loads
+  useEffect(() => {
+    loadAlerts();
+    loadGraph();
+    loadFeed();
+  }, [loadAlerts, loadGraph, loadFeed]);
+
+  // Polling intervals
+  useEffect(() => {
+    const alertsInterval = setInterval(loadAlerts, POLL_ALERTS_MS);
+    const feedInterval = setInterval(loadFeed, POLL_FEED_MS);
+    const graphInterval = setInterval(loadGraph, POLL_GRAPH_MS);
+    return () => {
+      clearInterval(alertsInterval);
+      clearInterval(feedInterval);
+      clearInterval(graphInterval);
+    };
+  }, [loadAlerts, loadFeed, loadGraph]);
+
+  const handleNodeClick = useCallback((node) => {
+    if (node && node.id) {
+      setSelectedEntity(prev => prev === node.id ? null : node.id);
+    }
+  }, []);
+
+  return (
+    <div className="app">
+      <header className="app-header">
+        <div className="header-title">
+          <span className="header-label">Bitcoin Transaction Monitor</span>
+          <span className="header-subtitle">NTRO Forensic Analysis Platform</span>
+        </div>
+        <div className="header-status">
+          <span className="status-dot"></span>
+          <span className="status-text">Live</span>
+          <span className="status-count">{alerts.length} alerts</span>
+          <span className="status-count">· {feedItems.length} feed</span>
+        </div>
+      </header>
+
+      <main className="triptych">
+        <aside className="panel-left">
+          <FeedTicker items={feedItems} />
+        </aside>
+
+        <section className="panel-center">
+          <GraphPanel
+            nodes={graphData.nodes}
+            edges={graphData.edges}
+            onNodeClick={handleNodeClick}
+            selectedEntity={selectedEntity}
+          />
+        </section>
+
+        <aside className="panel-right">
+          <AlertsPanel
+            alerts={alerts}
+            selectedEntity={selectedEntity}
+          />
+        </aside>
+      </main>
+    </div>
+  );
+}
