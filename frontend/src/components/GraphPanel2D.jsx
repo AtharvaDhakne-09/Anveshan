@@ -4,7 +4,7 @@ import React, { useRef, useEffect, useState, useCallback } from 'react';
  * Graph panel — 2D force-directed visualization using D3.
  * Canvas-based rendering for performance with large graphs.
  */
-export default function GraphPanel2D({ nodes, edges, onNodeClick, selectedEntity }) {
+export default function GraphPanel2D({ nodes, edges, graphMode, onGraphMode, onNodeClick, selectedEntity }) {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
   const simulationRef = useRef(null);
@@ -59,14 +59,20 @@ export default function GraphPanel2D({ nodes, edges, onNodeClick, selectedEntity
     canvas.width = w;
     canvas.height = h;
 
+    // Preserve positions of nodes already on screen so updates don't jump
+    const prevPos = new Map(dataRef.current.nodes.map(n => [n.id, n]));
+
     // Prepare nodes with positions
-    const graphNodes = nodes.map((n, i) => ({
-      ...n,
-      x: w / 2 + (Math.random() - 0.5) * w * 0.8,
-      y: h / 2 + (Math.random() - 0.5) * h * 0.8,
-      vx: 0,
-      vy: 0,
-    }));
+    const graphNodes = nodes.map(n => {
+      const prev = prevPos.get(n.id);
+      return {
+        ...n,
+        x: prev?.x ?? w / 2 + (Math.random() - 0.5) * w * 0.8,
+        y: prev?.y ?? h / 2 + (Math.random() - 0.5) * h * 0.8,
+        vx: 0,
+        vy: 0,
+      };
+    });
 
     // Prepare links
     const nodeMap = new Map(graphNodes.map(n => [n.id, n]));
@@ -150,7 +156,7 @@ export default function GraphPanel2D({ nodes, edges, onNodeClick, selectedEntity
         const radius = isWallet ? 6 : 8;
         ctx.arc(node.x || 0, node.y || 0, radius, 0, Math.PI * 2);
 
-        const color = getNodeColor(node.type, node.id, selectedRef.current);
+        const color = getNodeColor(node.type, node.id, node.live, selectedRef.current);
         ctx.fillStyle = color;
         ctx.fill();
 
@@ -186,6 +192,38 @@ export default function GraphPanel2D({ nodes, edges, onNodeClick, selectedEntity
       });
 
     d3.select(canvas).call(zoom);
+
+    // Auto-fit the whole graph into the visible area
+    function fitToView() {
+      if (!graphNodes.length) return;
+      const pad = 40;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, anyPos = false;
+      graphNodes.forEach(n => {
+        if (n.x == null || n.y == null) return;
+        anyPos = true;
+        if (n.x < minX) minX = n.x;
+        if (n.x > maxX) maxX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.y > maxY) maxY = n.y;
+      });
+      if (!anyPos) return;
+      const bw = (maxX - minX) || 1;
+      const bh = (maxY - minY) || 1;
+      const k = Math.max(0.1, Math.min((w - pad * 2) / bw, (h - pad * 2) / bh, 2.5));
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const t = d3.zoomIdentity.translate(w / 2 - cx * k, h / 2 - cy * k).scale(k);
+      d3.select(canvas).call(zoom.transform, t);
+    }
+
+    // Fit during the initial settling window, and again when the simulation ends
+    simulation.on('end', fitToView);
+    let fitTicks = 0;
+    const fitInterval = setInterval(() => {
+      fitToView();
+      fitTicks++;
+      if (fitTicks >= 10) clearInterval(fitInterval);
+    }, 600);
 
     // Mouse interactions
     const getNodeAtPoint = (ex, ey) => {
@@ -223,25 +261,54 @@ export default function GraphPanel2D({ nodes, edges, onNodeClick, selectedEntity
     render();
 
     return () => {
+      clearInterval(fitInterval);
       simulation.stop();
       canvas.removeEventListener('mousemove', handleMouseMove);
       canvas.removeEventListener('click', handleClick);
     };
   }, [nodes, edges, d3Ready, dims]);
 
-  function getNodeColor(type, id, selected) {
+  function getNodeColor(type, id, live, selected) {
     if (selected === id) return '#E8A33D';
     if (selected && selected !== id) return '#3a4455';
+    if (live) return type === 'wallet' ? '#3E8E7E' : '#E8A33D';
     return type === 'wallet' ? '#3fb950' : '#58a6ff';
   }
 
   return (
     <div className="graph-panel" ref={containerRef}>
       <div className="panel-header">
-        <h2>Transaction Graph</h2>
+        <div className="graph-header-row">
+          <h2>Transaction Graph</h2>
+          <div className="graph-mode-toggle">
+            <button
+              type="button"
+              className={`mode-btn${graphMode === 'base' ? ' active' : ''}`}
+              onClick={() => onGraphMode('base')}
+            >
+              Base
+            </button>
+            <button
+              type="button"
+              className={`mode-btn${graphMode === 'live' ? ' active' : ''}`}
+              onClick={() => onGraphMode('live')}
+            >
+              Live
+            </button>
+          </div>
+        </div>
         <div className="graph-legend">
-          <LegendItem color="#3fb950" label="Wallet" />
-          <LegendItem color="#58a6ff" label="Transaction" />
+          {graphMode === 'live' ? (
+            <>
+              <LegendItem color="#3E8E7E" label="Live Wallet" />
+              <LegendItem color="#E8A33D" label="Live Tx" />
+            </>
+          ) : (
+            <>
+              <LegendItem color="#3fb950" label="Wallet" />
+              <LegendItem color="#58a6ff" label="Transaction" />
+            </>
+          )}
         </div>
       </div>
       <div className="graph-container">
@@ -251,7 +318,11 @@ export default function GraphPanel2D({ nodes, edges, onNodeClick, selectedEntity
           </div>
         ) : nodes.length === 0 ? (
           <div className="graph-loading">
-            <span className="ui-text-secondary">No graph data. Run detect.py to generate entity_map.pkl.</span>
+            <span className="ui-text-secondary">
+              {graphMode === 'live'
+                ? 'No live transactions yet. Run live_feed.py to capture data.'
+                : 'No graph data. Run detect.py to generate entity_map.pkl.'}
+            </span>
           </div>
         ) : (
           <canvas ref={canvasRef} className="graph-canvas" />

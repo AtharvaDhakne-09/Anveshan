@@ -23,6 +23,18 @@ export async function fetchGraph(limit = 200) {
 }
 
 /**
+ * Fetch a graph built from the most recent live-feed transactions.
+ * Every node is tagged live=true.
+ */
+export async function fetchLiveGraph(limit = 50) {
+  const res = await fetch(`${API_BASE}/graph/live?limit=${limit}`);
+  if (!res.ok) throw new Error(`Live graph fetch failed: ${res.status}`);
+  const data = await res.json();
+  if (Array.isArray(data)) return { nodes: [], edges: [] };
+  return { nodes: data.nodes || [], edges: data.edges || [] };
+}
+
+/**
  * Fetch the last N rows from the live feed CSV.
  */
 export async function feedRecent(limit = 50) {

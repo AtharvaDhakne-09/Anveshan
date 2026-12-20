@@ -554,6 +554,45 @@ html, body {
   letter-spacing: 0.04em;
 }
 
+.graph-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+}
+
+.graph-mode-toggle {
+  display: inline-flex;
+  gap: 4px;
+  background: rgba(15, 20, 32, 0.6);
+  border: 1px solid var(--border-panel);
+  border-radius: 4px;
+  padding: 2px;
+}
+
+.graph-mode-toggle .mode-btn {
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  padding: 3px 10px;
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+
+.graph-mode-toggle .mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.graph-mode-toggle .mode-btn.active {
+  color: #E8A33D;
+  background: rgba(232, 163, 61, 0.12);
+}
+
 /* ===== Typography Classes ===== */
 .data-text {
   font-family: var(--font-data);

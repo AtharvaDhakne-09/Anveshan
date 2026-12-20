@@ -232,6 +232,74 @@ async def get_graph(limit: int = 200):
         return {"error": f"Failed to load graph: {str(e)}"}
 
 
+def graph_to_json(G, included_ids, node_type='base'):
+    """Serialize a subset of the graph to the nodes/edges JSON shape."""
+    nodes = []
+    for node_id, node_data in G.nodes(data=True):
+        clean_id = str(node_id).strip()
+        if clean_id not in included_ids:
+            continue
+
+        node_type_local = node_data.get('ntype', 'unknown')
+        node_info = {
+            "id": clean_id,
+            "type": node_type_local,
+            "live": node_type == 'live',
+        }
+
+        if node_type_local == 'wallet':
+            node_info["entity_id"] = str(node_data.get('entity_id', node_id)).strip()
+
+        if node_type_local == 'tx':
+            node_info.update({
+                "total_in": node_data.get('total_in', 0),
+                "total_out": node_data.get('total_out', 0),
+                "n_inputs": node_data.get('n_inputs', 0),
+                "n_outputs": node_data.get('n_outputs', 0),
+                "timestamp": str(node_data.get('timestamp', '')).strip()
+            })
+
+        nodes.append(node_info)
+
+    edges = []
+    for source, target, edge_data in G.edges(data=True):
+        s, t = str(source).strip(), str(target).strip()
+        if s in included_ids and t in included_ids:
+            edges.append({
+                "source": s,
+                "target": t,
+                "type": edge_data.get('etype', 'unknown')
+            })
+
+    return {"nodes": nodes, "edges": edges}
+
+
+@app.get("/graph/live")
+async def get_live_graph(limit: int = 50):
+    """
+    Build a graph from the most recent live-feed transactions in
+    data/live_transactions.csv. Every returned node is tagged live=true.
+    """
+    try:
+        live_feed_path = "data/live_transactions.csv"
+        if not os.path.exists(live_feed_path):
+            return {"error": "data/live_transactions.csv not found. Run live_feed.py first."}
+
+        df = load_csv_stripped(live_feed_path).tail(limit)
+        G = build_graph_from_csv(df)
+
+        included_ids = set()
+        tx_ids = [str(n).strip() for n, d in G.nodes(data=True) if d.get('ntype') == 'tx']
+        for txid in tx_ids:
+            included_ids.add(txid)
+            for neighbor in list(G.predecessors(txid)) + list(G.successors(txid)):
+                included_ids.add(str(neighbor).strip())
+
+        return graph_to_json(G, included_ids, node_type='live')
+    except Exception as e:
+        return {"error": f"Failed to load live graph: {str(e)}"}
+
+
 @app.get("/graph/subgraph/{txid}")
 async def get_subgraph(txid: str, radius: int = 2):
     """
