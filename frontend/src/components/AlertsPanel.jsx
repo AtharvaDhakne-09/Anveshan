@@ -5,7 +5,7 @@ import React, { useState, useEffect, useRef } from 'react';
  * Shows ranked alerts, expandable to show reason and evidence.
  * The single motion moment: high-severity alerts slide in.
  */
-export default function AlertsPanel({ alerts, selectedEntity }) {
+export default function AlertsPanel({ alerts, selectedEntity, focusedTxid, onAlertClick }) {
   const [expandedAlert, setExpandedAlert] = useState(null);
   const [animatingAlert, setAnimatingAlert] = useState(null);
   const prevAlertsRef = useRef([]);
@@ -84,8 +84,8 @@ export default function AlertsPanel({ alerts, selectedEntity }) {
             return (
               <div
                 key={alert.txid}
-                className={`alert-item ${severity} ${isExpanded ? 'expanded' : ''} ${isAnimating ? 'animating' : ''}`}
-                onClick={() => toggleExpand(alert.txid)}
+                className={`alert-item ${severity} ${isExpanded ? 'expanded' : ''} ${isAnimating ? 'animating' : ''} ${focusedTxid === alert.txid ? 'focused' : ''}`}
+                onClick={() => onAlertClick?.(alert.txid)}
               >
                 <div className="alert-header">
                   <span className="alert-rank">{String(alert.rank || idx + 1).padStart(2, '0')}</span>
@@ -104,7 +104,11 @@ export default function AlertsPanel({ alerts, selectedEntity }) {
                       </span>
                     </div>
                   </div>
-                  <button className="alert-expand-btn" aria-label="Expand alert">
+                  <button
+                    className="alert-expand-btn"
+                    aria-label="Expand alert"
+                    onClick={(e) => { e.stopPropagation(); toggleExpand(alert.txid); }}
+                  >
                     <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
                       <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
                     </svg>

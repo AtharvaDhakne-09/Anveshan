@@ -144,6 +144,34 @@ def load_graph():
     return _graph_cache
 
 
+def _make_reason(row, means, stds):
+    """Plain-English explanation mirroring detect.explain() logic."""
+    reasons = []
+    amt = row.get('log_amount', 0)
+    m, s = means.get('log_amount', 1), stds.get('log_amount', 1)
+    if s > 0 and abs(amt - m) > 2 * s:
+        if row.get('amount', 0) > means.get('amount', 0):
+            reasons.append(
+                f"unusually high amount: {row['amount']:.2f} BTC "
+                f"({row['amount'] / max(means.get('amount', 1), 0.001):.1f}x dataset mean)"
+            )
+    ni = row.get('n_inputs', 0)
+    if ni > means.get('n_inputs', 1) + 2 * stds.get('n_inputs', 1):
+        reasons.append(f"unusually many inputs: {ni} (dataset avg: {means.get('n_inputs', 0):.1f})")
+    no = row.get('n_outputs', 0)
+    if no > means.get('n_outputs', 1) + 2 * stds.get('n_outputs', 1):
+        reasons.append(f"unusually many outputs: {no} (dataset avg: {means.get('n_outputs', 0):.1f})")
+    cv = row.get('out_cv', 1)
+    if cv < 0.05 and no >= 6:
+        reasons.append(f"near-equal outputs suggest mixing: {no} outputs, CV={cv:.3f}")
+    out_var = row.get('out_var', 0)
+    if out_var > means.get('out_var', 0) + 2 * stds.get('out_var', 1):
+        reasons.append(f"high output variance: {out_var:.4f} (dataset avg: {means.get('out_var', 0):.4f})")
+    if not reasons:
+        reasons.append(f"low IsolationForest score: {row['if_score']:.4f}")
+    return ' | '.join(reasons)
+
+
 @app.get("/alerts")
 async def get_alerts():
     """
@@ -158,6 +186,35 @@ async def get_alerts():
             return {"error": "top20_anomalies.csv not found. Run detect.py first."}
     except Exception as e:
         return {"error": f"Failed to load alerts: {str(e)}"}
+
+
+@app.get("/alerts/all")
+async def get_alerts_all():
+    """
+    Get ALL flagged anomalies (anomaly_score == -1) with plain-English
+    reasons, from all_ranked.csv. Same row shape as /alerts.
+    """
+    try:
+        if not os.path.exists('all_ranked.csv'):
+            return {"error": "all_ranked.csv not found. Run detect.py first."}
+        df = load_csv_stripped('all_ranked.csv')
+        feature_cols = ['log_amount', 'n_inputs', 'n_outputs',
+                        'out_mean', 'out_var', 'out_cv', 'mixing_score']
+        means = {c: df[c].mean() for c in feature_cols if c in df.columns}
+        stds = {c: df[c].std() for c in feature_cols if c in df.columns}
+
+        flagged = df[df['anomaly_score'] == -1].copy()
+        flagged = flagged.sort_values('rank')
+        flagged['reason'] = flagged.apply(
+            lambda r: _make_reason(r, means, stds), axis=1
+        )
+
+        display_cols = ['rank', 'txid', 'amount', 'n_inputs', 'n_outputs',
+                       'if_score', 'anomaly_score', 'reason']
+        display_cols = [c for c in display_cols if c in flagged.columns]
+        return flagged[display_cols].to_dict(orient='records')
+    except Exception as e:
+        return {"error": f"Failed to load all alerts: {str(e)}"}
 
 
 @app.get("/graph")
@@ -275,7 +332,7 @@ def graph_to_json(G, included_ids, node_type='base'):
 
 
 @app.get("/graph/live")
-async def get_live_graph(limit: int = 50):
+async def get_live_graph(limit: int = 100):
     """
     Build a graph from the most recent live-feed transactions in
     data/live_transactions.csv. Every returned node is tagged live=true.
@@ -298,6 +355,53 @@ async def get_live_graph(limit: int = 50):
         return graph_to_json(G, included_ids, node_type='live')
     except Exception as e:
         return {"error": f"Failed to load live graph: {str(e)}"}
+
+
+@app.get("/graph/live/subgraph/{node_id}")
+async def get_live_subgraph(node_id: str, radius: int = 2):
+    """
+    Get a subgraph centered on a node (tx or wallet) built from the
+    most recent live-feed transactions. For wallet centers, the wallet's
+    own transactions plus 1-hop transactions are seeded, then radius
+    expands outward.
+    """
+    try:
+        live_feed_path = "data/live_transactions.csv"
+        if not os.path.exists(live_feed_path):
+            return {"error": "data/live_transactions.csv not found. Run live_feed.py first."}
+
+        # Cap at the most recent 1000 txs (matches the live view) for speed
+        df = load_csv_stripped(live_feed_path).tail(1000)
+        G = build_graph_from_csv(df)
+        clean_id = node_id.strip()
+
+        if not G.has_node(clean_id):
+            return {"error": f"Node {node_id} not found in live graph."}
+
+        target = clean_id
+        seed = {clean_id}
+        if G.nodes[clean_id].get('ntype') == 'wallet':
+            # Wallet center: include its own txs as seeds, expand 1 extra hop
+            tx_seeds = set(list(G.predecessors(clean_id)) + list(G.successors(clean_id)))
+            tx_seeds = {str(n).strip() for n in tx_seeds if G.nodes[n].get('ntype') == 'tx'}
+            seed = tx_seeds
+            radius = radius + 1
+
+        included_ids = set(str(n).strip() for n in seed)
+        current_frontier = seed
+        for _ in range(radius):
+            next_frontier = set()
+            for n in current_frontier:
+                if G.has_node(n):
+                    next_frontier.update(G.predecessors(n))
+                    next_frontier.update(G.successors(n))
+            included_ids.update(str(x).strip() for x in next_frontier)
+            current_frontier = next_frontier
+
+        included_ids.add(clean_id)
+        return graph_to_json(G, included_ids, node_type='live') | {"center": clean_id}
+    except Exception as e:
+        return {"error": f"Failed to load live subgraph: {str(e)}"}
 
 
 @app.get("/graph/subgraph/{txid}")
@@ -378,10 +482,10 @@ async def get_subgraph(txid: str, radius: int = 2):
 
 
 @app.get("/feed/recent")
-async def get_feed_recent(limit: int = 50):
+async def get_feed_recent(limit: int = 100):
     """
     Get the last N rows from the live feed CSV
-    Defaults to 50 rows as requested
+    Defaults to 100 rows.
     """
     try:
         live_feed_path = "data/live_transactions.csv"

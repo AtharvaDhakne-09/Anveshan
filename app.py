@@ -9,9 +9,11 @@ What it does, in order:
      top20_anomalies.csv, all_ranked.csv, entity_map.pkl). If any are
      missing, runs generate_data.py and detect.py to produce them.
   2. Starts the FastAPI backend (api.py) on http://localhost:8000
-  3. Starts the Vite frontend (npm run dev) on http://localhost:3000
-  4. Opens the browser at http://localhost:3000
-  5. Watches both processes; tears them down cleanly on Ctrl+C
+  3. Starts the live Bitcoin feed (live_feed.py) so real unconfirmed
+     transactions keep streaming into data/live_transactions.csv
+  4. Starts the Vite frontend (npm run dev) on http://localhost:3000
+  5. Opens the browser at http://localhost:3000
+  6. Watches all processes; tears them down cleanly on Ctrl+C
 
 Streamlit-only mode (original dashboard, unchanged):
     python app.py --streamlit
@@ -46,6 +48,7 @@ REQUIRED_OUTPUTS = [
 ]
 
 BACKEND_SCRIPT = 'api.py'
+LIVE_FEED_SCRIPT = 'live_feed.py'
 FRONTEND_HOST = 'http://localhost:3000'
 BACKEND_HOST = 'http://localhost:8000'
 
@@ -98,6 +101,17 @@ def start_backend():
     )
 
 
+def start_live_feed():
+    """Stream real unconfirmed Bitcoin transactions into data/live_transactions.csv."""
+    print('>> Starting live Bitcoin feed (live_feed.py) ...')
+    return subprocess.Popen(
+        [sys.executable, LIVE_FEED_SCRIPT],
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def start_frontend():
     print(f'>> Starting Vite dev server on {FRONTEND_HOST} ...')
     # shell=True on Windows so npm.cmd is found in PATH
@@ -105,8 +119,8 @@ def start_frontend():
         ['npm', 'run', 'dev'],
         cwd=FRONTEND_DIR,
         shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
 
@@ -142,6 +156,9 @@ def run_full():
     backend = start_backend()
     wait_for(f'{BACKEND_HOST}/health', timeout=15, name='FastAPI backend')
 
+    # 2b. Live feed — real unconfirmed txs keep flowing into data/
+    live_feed = start_live_feed()
+
     # 3. Frontend
     frontend = start_frontend()
     wait_for(FRONTEND_HOST, timeout=25, name='Vite frontend')
@@ -176,13 +193,21 @@ def run_full():
                 print('\n[ERROR] Frontend (npm) exited unexpectedly.')
                 backend.terminate()
                 sys.exit(1)
+            if live_feed is not None and live_feed.poll() is not None:
+                print('\n[WARN] Live feed (live_feed.py) stopped — graph will '
+                      'not receive new transactions. Restart it manually if needed.')
+                live_feed = None
     except KeyboardInterrupt:
         print('\n[app] Shutting down...')
     finally:
         backend.terminate()
         frontend.terminate()
+        if live_feed is not None:
+            live_feed.terminate()
         backend.wait(timeout=5)
         frontend.wait(timeout=5)
+        if live_feed is not None:
+            live_feed.wait(timeout=5)
         print('[app] Stopped.')
 
 
